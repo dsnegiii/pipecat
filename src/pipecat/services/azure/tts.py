@@ -59,6 +59,18 @@ def sample_rate_to_output_format(sample_rate: int) -> SpeechSynthesisOutputForma
         Corresponding Azure SpeechSynthesisOutputFormat enum value.
         Defaults to Raw24Khz16BitMonoPcm if sample rate not found.
     """
+    return _output_format_and_sample_rate(sample_rate)[0]
+
+
+def _output_format_and_sample_rate(sample_rate: int) -> tuple[SpeechSynthesisOutputFormat, int]:
+    """Select the raw PCM format and the rate Azure synthesizes at.
+
+    Args:
+        sample_rate: Requested output sample rate in Hz.
+
+    Returns:
+        The Azure output format and its sample rate in Hz.
+    """
     sample_rate_map = {
         8000: SpeechSynthesisOutputFormat.Raw8Khz16BitMonoPcm,
         16000: SpeechSynthesisOutputFormat.Raw16Khz16BitMonoPcm,
@@ -67,7 +79,13 @@ def sample_rate_to_output_format(sample_rate: int) -> SpeechSynthesisOutputForma
         44100: SpeechSynthesisOutputFormat.Raw44100Hz16BitMonoPcm,
         48000: SpeechSynthesisOutputFormat.Raw48Khz16BitMonoPcm,
     }
-    return sample_rate_map.get(sample_rate, SpeechSynthesisOutputFormat.Raw24Khz16BitMonoPcm)
+    if sample_rate in sample_rate_map:
+        return sample_rate_map[sample_rate], sample_rate
+    logger.warning(
+        f"Azure TTS has no raw PCM output format for {sample_rate} Hz; "
+        "synthesizing at 24000 Hz and resampling to the requested rate."
+    )
+    return SpeechSynthesisOutputFormat.Raw24Khz16BitMonoPcm, 24000
 
 
 @dataclass
@@ -418,6 +436,7 @@ class AzureTTSService(TTSService, AzureBaseTTSService):
         # Initialize Azure-specific functionality from mixin
         self._init_azure_base(api_key=api_key, region=region, private_endpoint=private_endpoint)
 
+        self._output_sample_rate = 0  # Initialized in setup().
         self._speech_config = None
         self._speech_synthesizer = None
         self._audio_queue = asyncio.Queue()
@@ -472,9 +491,8 @@ class AzureTTSService(TTSService, AzureBaseTTSService):
         language = assert_given(self._settings.language)
         if language:
             self._speech_config.speech_synthesis_language = language
-        self._speech_config.set_speech_synthesis_output_format(
-            sample_rate_to_output_format(self.sample_rate)
-        )
+        output_format, self._output_sample_rate = _output_format_and_sample_rate(self.sample_rate)
+        self._speech_config.set_speech_synthesis_output_format(output_format)
         self._speech_config.set_service_property(
             "synthesizer.synthesis.connection.synthesisConnectionImpl",
             "websocket",
@@ -882,7 +900,7 @@ class AzureTTSService(TTSService, AzureBaseTTSService):
 
                     frame = TTSAudioRawFrame(
                         audio=chunk,
-                        sample_rate=self.sample_rate,
+                        sample_rate=self._output_sample_rate,
                         num_channels=1,
                         context_id=context_id,
                     )
@@ -893,7 +911,7 @@ class AzureTTSService(TTSService, AzureBaseTTSService):
                 # so we use max_word_offset as a workaround. At other sample rates,
                 # audio_duration is accurate.
                 # TODO: Remove after Azure fixes word boundary timing at 8kHz
-                if self.sample_rate == 8000:
+                if self._output_sample_rate == 8000:
                     self._cumulative_audio_offset += self._current_sentence_max_word_offset
                 else:
                     self._cumulative_audio_offset += self._current_sentence_duration
@@ -1014,6 +1032,7 @@ class AzureHttpTTSService(TTSService, AzureBaseTTSService):
         # Initialize Azure-specific functionality from mixin
         self._init_azure_base(api_key=api_key, region=region, private_endpoint=private_endpoint)
 
+        self._output_sample_rate = 0  # Initialized in setup().
         self._speech_config = None
         self._speech_synthesizer = None
 
@@ -1054,9 +1073,8 @@ class AzureHttpTTSService(TTSService, AzureBaseTTSService):
         language = assert_given(self._settings.language)
         if language:
             self._speech_config.speech_synthesis_language = language
-        self._speech_config.set_speech_synthesis_output_format(
-            sample_rate_to_output_format(self.sample_rate)
-        )
+        output_format, self._output_sample_rate = _output_format_and_sample_rate(self.sample_rate)
+        self._speech_config.set_speech_synthesis_output_format(output_format)
         self._speech_synthesizer = SpeechSynthesizer(
             speech_config=self._speech_config, audio_config=None
         )
@@ -1085,7 +1103,7 @@ class AzureHttpTTSService(TTSService, AzureBaseTTSService):
             # Azure always sends a 44-byte header. Strip it off.
             yield TTSAudioRawFrame(
                 audio=result.audio_data[44:],
-                sample_rate=self.sample_rate,
+                sample_rate=self._output_sample_rate,
                 num_channels=1,
                 context_id=context_id,
             )
